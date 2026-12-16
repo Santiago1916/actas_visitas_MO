@@ -7,6 +7,12 @@ import { DayPicker } from "react-day-picker";
 import { es } from "date-fns/locale";
 import SignatureField from "../components/SignatureField";
 import AlarmTimeField from "../components/AlarmTimeField";
+import {
+  LOCATION_STATUS,
+  LocationBanner,
+  LocationHelpModal,
+  detectPlatform,
+} from "../components/LocationStatus";
 
 const STORAGE_KEY = "actaVisitaDraft.v4.next";
 const THEME_KEY = "actaVisitaTheme.v1";
@@ -33,6 +39,9 @@ const GEOLOCATION_FALLBACK_OPTIONS = Object.freeze({
   timeout: 10000,
   maximumAge: 5 * 60 * 1000,
 });
+// Una ubicacion tomada en esta misma pagina sirve de respaldo al enviar si el
+// dispositivo no responde en ese momento (la visita sigue en el mismo sitio).
+const WARM_LOCATION_MAX_AGE_MS = 20 * 60 * 1000;
 const SERVICE_RATING_OPTIONS = Object.freeze([
   { value: "1", hint: "Muy malo" },
   { value: "2", hint: "Malo" },
@@ -481,6 +490,11 @@ export default function Page() {
   const [isCalendarOpen, setIsCalendarOpen] = useState(false);
   const [isDataPolicyModalOpen, setIsDataPolicyModalOpen] = useState(false);
   const [theme, setTheme] = useState("light");
+  const [locationStatus, setLocationStatus] = useState(LOCATION_STATUS.idle);
+  const [isLocationHelpOpen, setIsLocationHelpOpen] = useState(false);
+  const [platform, setPlatform] = useState("other");
+  const warmLocationRef = useRef(null);
+  const locationCheckRef = useRef(null);
   const [isThemeHydrated, setIsThemeHydrated] = useState(false);
   const asesorRef = useRef(null);
   const responsableRef = useRef(null);
@@ -543,6 +557,10 @@ export default function Page() {
 
     function handleEsc(event) {
       if (event.key === "Escape") {
+        if (isLocationHelpOpen) {
+          setIsLocationHelpOpen(false);
+          return;
+        }
         if (isDataPolicyModalOpen) {
           setIsDataPolicyModalOpen(false);
           return;
@@ -557,7 +575,7 @@ export default function Page() {
       document.removeEventListener("mousedown", handleClickOutside);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [isCalendarOpen, isDataPolicyModalOpen]);
+  }, [isCalendarOpen, isDataPolicyModalOpen, isLocationHelpOpen]);
 
   useEffect(() => {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -591,6 +609,108 @@ export default function Page() {
       localStorage.removeItem(STORAGE_KEY);
     }
   }, [maxCalendarDate, minCalendarDate]);
+
+  useEffect(() => {
+    setPlatform(detectPlatform());
+
+    if (!navigator.geolocation || window.isSecureContext === false) {
+      setLocationStatus(LOCATION_STATUS.unsupported);
+      return undefined;
+    }
+
+    let permission = null;
+    let cancelled = false;
+
+    const applyPermissionState = (state) => {
+      if (cancelled) return;
+      if (state === "granted") {
+        checkLocation();
+      } else if (state === "denied") {
+        setLocationStatus(LOCATION_STATUS.denied);
+      } else {
+        setLocationStatus(LOCATION_STATUS.prompt);
+      }
+    };
+    const handlePermissionChange = () => applyPermissionState(permission?.state);
+
+    if (navigator.permissions?.query) {
+      navigator.permissions
+        .query({ name: "geolocation" })
+        .then((status) => {
+          permission = status;
+          applyPermissionState(status.state);
+          status.addEventListener?.("change", handlePermissionChange);
+        })
+        .catch(() => applyPermissionState("prompt"));
+    } else {
+      applyPermissionState("prompt");
+    }
+
+    return () => {
+      cancelled = true;
+      permission?.removeEventListener?.("change", handlePermissionChange);
+    };
+    // checkLocation solo usa setters y refs: basta con correr al montar.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  function locationStatusFromError(error) {
+    if (error?.code === 1) return LOCATION_STATUS.denied;
+    if (error?.code === 2) return LOCATION_STATUS.unavailable;
+    if (error?.code === 3) return LOCATION_STATUS.timeout;
+    return LOCATION_STATUS.unsupported;
+  }
+
+  function mapPosition(position) {
+    return {
+      lat: position.coords.latitude,
+      lng: position.coords.longitude,
+      capturedAt: new Date().toISOString(),
+    };
+  }
+
+  function rememberLocation(location) {
+    warmLocationRef.current = { ...location, capturedAtMs: Date.now() };
+    setLocationStatus(LOCATION_STATUS.ready);
+  }
+
+  async function readDeviceLocation() {
+    try {
+      return mapPosition(await requestBrowserLocation(GEOLOCATION_PRECISE_OPTIONS));
+    } catch (error) {
+      if (error?.code !== 2 && error?.code !== 3) throw error;
+      return mapPosition(await requestBrowserLocation(GEOLOCATION_FALLBACK_OPTIONS));
+    }
+  }
+
+  // Revisa la ubicacion apenas se abre el formulario (o cuando el usuario lo
+  // pide), para que el problema se vea antes de firmar y no al enviar.
+  function checkLocation() {
+    if (locationCheckRef.current) return locationCheckRef.current;
+
+    setLocationStatus(LOCATION_STATUS.checking);
+    locationCheckRef.current = readDeviceLocation()
+      .then((location) => {
+        rememberLocation(location);
+        return location;
+      })
+      .catch((error) => {
+        const nextStatus = locationStatusFromError(error);
+        setLocationStatus(nextStatus);
+        logFrontendEvent("warn", "acta.location_check_failed", {
+          phase: "precheck",
+          geolocationCode: error?.code ?? null,
+          status: nextStatus,
+          message: error?.message || null,
+        });
+        return null;
+      })
+      .finally(() => {
+        locationCheckRef.current = null;
+      });
+
+    return locationCheckRef.current;
+  }
 
   function clearFieldError(name) {
     setErrors((prev) => {
@@ -736,86 +856,54 @@ export default function Page() {
   }
 
   async function captureLocationWithRetry() {
-    const mapPosition = (position) => ({
-      lat: position.coords.latitude,
-      lng: position.coords.longitude,
-      capturedAt: new Date().toISOString(),
-    });
+    const logContext = { ...getActaLogContext(formData, actaType), phase: "locating" };
 
-    const tryCapture = async () => {
-      try {
-        const precisePosition = await requestBrowserLocation(GEOLOCATION_PRECISE_OPTIONS);
-        return mapPosition(precisePosition);
-      } catch (error) {
-        if (error?.code === 1) {
-          logFrontendEvent("warn", "acta.location_permission_denied", {
-            ...getActaLogContext(formData, actaType),
-            phase: "locating",
-          });
-          throw error;
-        }
+    if (locationCheckRef.current) {
+      await locationCheckRef.current;
+    }
 
-        if (error?.code === 2 || error?.code === 3) {
-          logFrontendEvent("warn", "acta.location_precise_failed", {
-            ...getActaLogContext(formData, actaType),
-            phase: "locating",
-            geolocationCode: error.code,
-            message: error.message || null,
-          });
-          sileo.info({
-            title: "Reintentando ubicacion",
-            description: "El GPS tardo mas de lo esperado. Intentando con una ubicacion aproximada del dispositivo.",
-          });
-
-          const fallbackPosition = await requestBrowserLocation(GEOLOCATION_FALLBACK_OPTIONS);
-          return mapPosition(fallbackPosition);
-        }
-
-        throw error;
-      }
-    };
+    const recent = warmLocationRef.current;
+    if (recent && Date.now() - recent.capturedAtMs <= 60 * 1000) {
+      const { capturedAtMs, ...location } = recent;
+      return location;
+    }
 
     try {
-      return await tryCapture();
+      setLocationStatus(LOCATION_STATUS.checking);
+      const location = await readDeviceLocation();
+      rememberLocation(location);
+      return location;
     } catch (error) {
-      if (error?.code === 1) {
-        const retry = window.confirm(
-          "Debes permitir la ubicacion para enviar el PDF. Deseas volver a intentarlo ahora?"
-        );
-        if (retry) {
-          try {
-            return await tryCapture();
-          } catch {
-            throw new Error("No se obtuvo ubicacion. Habilita el permiso de ubicacion y vuelve a intentar.");
-          }
-        }
-        throw new Error("Permiso de ubicacion cancelado por el usuario.");
+      const nextStatus = locationStatusFromError(error);
+      const warm = warmLocationRef.current;
+
+      if (
+        nextStatus !== LOCATION_STATUS.denied &&
+        warm &&
+        Date.now() - warm.capturedAtMs <= WARM_LOCATION_MAX_AGE_MS
+      ) {
+        logFrontendEvent("warn", "acta.location_reused", {
+          ...logContext,
+          geolocationCode: error?.code ?? null,
+          ageMs: Date.now() - warm.capturedAtMs,
+        });
+        setLocationStatus(LOCATION_STATUS.ready);
+        const { capturedAtMs, ...location } = warm;
+        return location;
       }
 
-      if (error?.code === 2) {
-        logFrontendEvent("error", "acta.location_unavailable", {
-          ...getActaLogContext(formData, actaType),
-          phase: "locating",
-          geolocationCode: error.code,
-          message: error.message || null,
-        });
-        throw new Error("No se pudo determinar la ubicacion actual.");
-      }
-      if (error?.code === 3) {
-        logFrontendEvent("error", "acta.location_timeout", {
-          ...getActaLogContext(formData, actaType),
-          phase: "locating",
-          geolocationCode: error.code,
-          message: error.message || null,
-        });
-        throw new Error("Tiempo agotado al solicitar ubicacion. Intenta activar GPS, datos moviles o Wi-Fi y vuelve a intentarlo.");
-      }
+      setLocationStatus(nextStatus);
+      setIsLocationHelpOpen(true);
       logFrontendEvent("error", "acta.location_failed", {
-        ...getActaLogContext(formData, actaType),
-        phase: "locating",
-        message: error?.message || "Error obteniendo la ubicacion.",
+        ...logContext,
+        geolocationCode: error?.code ?? null,
+        status: nextStatus,
+        message: error?.message || null,
       });
-      throw new Error(error?.message || "Error obteniendo la ubicacion.");
+
+      const friendly = new Error("Sigue los pasos que aparecen en pantalla y vuelve a pulsar «Guardar PDF».");
+      friendly.title = "Falta la ubicación";
+      throw friendly;
     }
   }
 
@@ -1419,6 +1507,13 @@ export default function Page() {
           </div>
         </header>
 
+        <LocationBanner
+          status={locationStatus}
+          disabled={isSending}
+          onActivate={() => checkLocation()}
+          onOpenHelp={() => setIsLocationHelpOpen(true)}
+        />
+
         <form className="form-grid" noValidate>
           <fieldset className="form-shell" disabled={isSending}>
             <p className="required-note">
@@ -1775,6 +1870,15 @@ V = Verificar`}
             </div>
           </section>
         </div>
+      ) : null}
+
+      {isLocationHelpOpen ? (
+        <LocationHelpModal
+          status={locationStatus}
+          platform={platform}
+          onRetry={() => checkLocation()}
+          onClose={() => setIsLocationHelpOpen(false)}
+        />
       ) : null}
     </main>
   );
