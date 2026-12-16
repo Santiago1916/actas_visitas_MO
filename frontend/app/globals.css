@@ -677,6 +677,77 @@ textarea {
   gap: 0.55rem;
 }
 
+.location-banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.7rem;
+  margin: 0.9rem 0 0;
+  padding: 0.75rem 1rem;
+  border-radius: 16px;
+  border: 1px solid var(--location-border, var(--glass-border));
+  background: var(--location-bg, var(--glass-bg));
+  color: var(--text);
+}
+
+.location-banner.is-info {
+  --location-border: color-mix(in srgb, var(--focus) 55%, transparent);
+  --location-bg: color-mix(in srgb, var(--focus) 12%, var(--input-bg));
+  --location-dot: var(--focus);
+}
+
+.location-banner.is-ok {
+  --location-border: color-mix(in srgb, #1fa463 55%, transparent);
+  --location-bg: color-mix(in srgb, #1fa463 12%, var(--input-bg));
+  --location-dot: #1fa463;
+}
+
+.location-banner.is-warn {
+  --location-border: color-mix(in srgb, #f0a020 65%, transparent);
+  --location-bg: color-mix(in srgb, #f0a020 16%, var(--input-bg));
+  --location-dot: #f0a020;
+}
+
+.location-banner.is-error {
+  --location-border: color-mix(in srgb, var(--accent) 65%, transparent);
+  --location-bg: color-mix(in srgb, var(--accent) 14%, var(--input-bg));
+  --location-dot: var(--accent);
+}
+
+.location-banner-dot {
+  width: 0.7rem;
+  height: 0.7rem;
+  flex: none;
+  border-radius: 50%;
+  background: var(--location-dot, var(--focus));
+}
+
+.location-banner-text {
+  flex: 1 1 16rem;
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.location-steps {
+  margin: 0;
+  padding-left: 1.3rem;
+  display: grid;
+  gap: 0.5rem;
+  font-size: 0.95rem;
+  line-height: 1.45;
+}
+
+.location-checking {
+  font-weight: 700;
+  color: color-mix(in srgb, var(--brand) 70%, var(--text) 30%);
+}
+
+.location-modal {
+  width: min(560px, 100%);
+}
+
 .signature-panel h3 {
   margin: 0 0 0.66rem;
   font-size: 0.95rem;
